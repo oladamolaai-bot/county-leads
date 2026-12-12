@@ -2,13 +2,14 @@ name: Daily County Real Estate Leads
 
 on:
   schedule:
-    # 8:00 AM EST (UTC-5) = 13:00 UTC, Monday through Friday
+    # Runs Monday-Friday at 13:00 UTC (8:00 AM EST)
     - cron: "0 13 * * 1-5"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 jobs:
   scrape-and-email:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,12 +20,16 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
 
       - name: Run scraper and send daily CSV
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          ONLY_UPCOMING: "true"
           SEND_EMAIL: "true"
         run: python scraper.py
