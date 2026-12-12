@@ -9,10 +9,12 @@ from urllib.parse import urljoin
 
 import pandas as pd
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 load_dotenv()
 
 OUTPUT_COLUMNS = [
@@ -67,6 +69,67 @@ def parse_clean_date(raw_val: str) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
+def dismiss_modals(page) -> None:
+    """Clicks OK / Continue / Agree buttons if RealAuction shows a disclaimer popup."""
+    for label in ["OK", "Continue", "I Agree", "Accept", "Close"]:
+        btn = page.locator(f"button:has-text('{label}'), input[value='{label}'], a:has-text('{label}')").first
+        if btn.count() > 0:
+            try:
+                btn.click(timeout=2000)
+                page.wait_for_timeout(1000)
+            except Exception:
+                pass
+
+
+def extract_dates_from_realauction_html(html: str, base_url: str, cutoff_date: str, only_upcoming: bool) -> List[tuple[str, str]]:
+    """Extracts upcoming auction dates from RealAuction calendar HTML (attributes, JS, aria-labels, links)."""
+    soup = BeautifulSoup(html, "html.parser")
+    targets: List[tuple[str, str]] = []
+    seen = set()
+
+    # 1. Scan all MM/DD/YYYY occurrences inside calendar cells, links, onclicks, and aria-labels
+    for el in soup.select("td, a, div, span"):
+        attrs_blob = " ".join(str(v) for v in el.attrs.values())
+        text_blob = el.get_text(" ", strip=True)
+        combined_blob = f"{attrs_blob} {text_blob}"
+
+        for m in re.finditer(r"\b(\d{1,2}/\d{1,2}/20\d{2})\b", combined_blob):
+            raw_mdy = m.group(1)
+            clean_dt = parse_clean_date(raw_mdy)
+            if not clean_dt:
+                continue
+            if only_upcoming and clean_dt < cutoff_date:
+                continue
+            if clean_dt in seen:
+                continue
+
+            # Only treat as an auction day if element looks clickable or mentions auction/sale/items
+            cls_str = " ".join(el.get("class", [])).lower()
+            is_auction_cell = (
+                el.name == "a"
+                or "calsel" in cls_str
+                or "calbox" in cls_str
+                or "onclick" in el.attrs
+                or "aria-label" in el.attrs
+                or re.search(r"auction|sale|item|foreclos|sheriff|\b\d+\b", text_blob, re.I)
+            )
+            if not is_auction_cell:
+                continue
+
+            seen.add(clean_dt)
+            href = el.get("href", "") if el.name == "a" else ""
+            if href and not href.startswith("javascript"):
+                target_url = urljoin(base_url, href)
+            else:
+                target_url = (
+                    f"{base_url.rstrip('/')}/index.cfm?"
+                    f"zaction=AUCTION&zmethod=PREVIEW&AUCTIONDATE={raw_mdy}"
+                )
+            targets.append((clean_dt, target_url))
+
+    return targets
+
+
 def scrape_realauction_calendar(
     base_url: str,
     county_state: str,
@@ -74,83 +137,67 @@ def scrape_realauction_calendar(
     cutoff_date: str,
     only_upcoming: bool,
 ) -> List[Dict[str, str]]:
-    """Uses headless Chromium to read upcoming auction dates and property cards from RealAuction."""
     rows: List[Dict[str, str]] = []
     cal_url = f"{base_url.rstrip('/')}/index.cfm?zaction=USER&zmethod=CALENDAR"
 
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            context = browser.new_context(user_agent=HEADERS["User-Agent"])
+            context = browser.new_context(
+                user_agent=HEADERS["User-Agent"],
+                viewport={"width": 1366, "height": 900},
+            )
             page = context.new_page()
-            page.goto(cal_url, wait_until="networkidle", timeout=45000)
-            page.wait_for_timeout(2000)
+            page.goto(cal_url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(3000)
+            dismiss_modals(page)
 
-            # Collect candidate day links or auction date URLs from the calendar
+            title = page.title()
+            print(f"[{county_state}] Loaded page title: {title!r} | URL: {page.url}")
+
             date_targets: List[tuple[str, str]] = []
             seen_dates = set()
 
-            # Check current month and next month on calendar
-            for step in range(2):
-                if step == 1:
-                    next_btn = page.locator("a[title*='Next'], .CALNEXT, a:has-text('Next')").first
+            # Check current month + next 2 months
+            for step in range(3):
+                if step > 0:
+                    next_btn = page.locator(
+                        "a[title*='Next'], .CALNEXT, td.CALNEXT, a:has-text('Next'), span:has-text('>')"
+                    ).first
                     if next_btn.count() > 0:
                         try:
-                            next_btn.click()
+                            next_btn.click(timeout=3000)
                             page.wait_for_timeout(2000)
                         except Exception:
                             pass
 
-                # Look for calendar boxes with auction counts or date links
-                links = page.locator("a[href*='AUCTION'], a[href*='PREVIEW'], td[onclick], .CALSEL a, .CALBOX a")
-                count = links.count()
-                for i in range(count):
-                    el = links.nth(i)
-                    href = el.get_attribute("href") or ""
-                    onclick = el.get_attribute("onclick") or ""
-                    text = el.inner_text().strip()
-
-                    date_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})", href + " " + onclick + " " + text)
-                    if not date_match:
-                        continue
-                    clean_dt = parse_clean_date(date_match.group(1))
-                    if not clean_dt:
-                        continue
-                    if only_upcoming and clean_dt < cutoff_date:
-                        continue
-                    if clean_dt in seen_dates:
-                        continue
-
-                    seen_dates.add(clean_dt)
-                    if href and not href.startswith("javascript"):
-                        target_url = urljoin(cal_url, href)
-                    else:
-                        target_url = (
-                            f"{base_url.rstrip('/')}/index.cfm?"
-                            f"zaction=AUCTION&zmethod=PREVIEW&AUCTIONDATE={date_match.group(1)}"
-                        )
-                    date_targets.append((clean_dt, target_url))
+                html = page.content()
+                found = extract_dates_from_realauction_html(html, base_url, cutoff_date, only_upcoming)
+                for clean_dt, t_url in found:
+                    if clean_dt not in seen_dates:
+                        seen_dates.add(clean_dt)
+                        date_targets.append((clean_dt, t_url))
 
             date_targets.sort(key=lambda x: x[0])
-            print(f"[{county_state}] Found {len(date_targets)} upcoming auction date(s): {[d for d, _ in date_targets[:8]]}")
+            print(f"[{county_state}] Found {len(date_targets)} upcoming auction date(s): {[d for d, _ in date_targets[:10]]}")
+
+            if not date_targets:
+                # Print short diagnostic snippet so we can see what the page rendered
+                body_text = re.sub(r"\s+", " ", BeautifulSoup(page.content(), "html.parser").get_text(" ", strip=True))
+                print(f"[{county_state}] Page snippet: {body_text[:280]!r}")
 
             for clean_dt, target_url in date_targets[:8]:
                 try:
-                    page.goto(target_url, wait_until="networkidle", timeout=45000)
-                    page.wait_for_timeout(2000)
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(2500)
+                    dismiss_modals(page)
 
-                    # Scrape up to 3 pages of auction items per sale date
-                    for page_num in range(3):
-                        html = page.content()
-                        soup = BeautifulSoup(html, "html.parser")
-
-                        # RealAuction typically renders items inside .AUCTION_ITEM cards or structured tables
-                        items = soup.select(".AUCTION_ITEM, div[id^='AITEM_'], tr.AUCTION_ITEM")
+                    for page_num in range(4):
+                        soup = BeautifulSoup(page.content(), "html.parser")
+                        items = soup.select(".AUCTION_ITEM, div[id^='AITEM_'], tr.AUCTION_ITEM, .AUCTION_STATS")
                         if items:
                             for item in items:
-                                text_block = item.get_text("\n", strip=True)
-                                lines = [ln.strip() for ln in text_block.split("\n") if ln.strip()]
-
+                                lines = [ln.strip() for ln in item.get_text("\n", strip=True).split("\n") if ln.strip()]
                                 case_id = ""
                                 address = ""
                                 amount = ""
@@ -165,13 +212,12 @@ def scrape_realauction_calendar(
                                         address = lines[idx + 1]
                                     elif ("opening bid" in low or "judgment" in low or "minimum bid" in low) and idx + 1 < len(lines):
                                         amount = lines[idx + 1]
-                                    elif ("plaintiff" in low) and idx + 1 < len(lines):
+                                    elif "plaintiff" in low and idx + 1 < len(lines):
                                         plaintiff = lines[idx + 1]
                                     elif "canceled" in low or "cancelled" in low:
                                         status = "Canceled"
 
                                 if not address:
-                                    # Fallback: look for street address pattern
                                     for ln in lines:
                                         if re.match(r"^\d+\s+[A-Za-z0-9\s\.\-#]+", ln) and len(ln) > 8:
                                             address = ln
@@ -197,7 +243,6 @@ def scrape_realauction_calendar(
                                         )
                                     )
                         else:
-                            # Fallback table parser if RealAuction renders a flat table
                             for tr in soup.select("table tr"):
                                 cells = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
                                 if len(cells) >= 3 and any(re.search(r"\d+\s+[A-Za-z]+", c) for c in cells):
@@ -217,7 +262,7 @@ def scrape_realauction_calendar(
                         next_page = page.locator("span.PageRight, a:has-text('Next Page'), input[title*='Next']").first
                         if next_page.count() > 0:
                             try:
-                                next_page.click()
+                                next_page.click(timeout=2000)
                                 page.wait_for_timeout(1500)
                             except Exception:
                                 break
@@ -235,7 +280,7 @@ def scrape_realauction_calendar(
 
 
 def fetch_wayne_mi(cutoff_date: str, only_upcoming: bool) -> List[Dict[str, str]]:
-    """Checks Wayne County Treasurer auction batch pages for active listings."""
+    """Checks Wayne County Treasurer auction batch pages with verify=False due to broken intermediate SSL cert."""
     rows: List[Dict[str, str]] = []
     urls = [
         "https://waynecountytreasurermi.com/batches.html",
@@ -244,7 +289,7 @@ def fetch_wayne_mi(cutoff_date: str, only_upcoming: bool) -> List[Dict[str, str]
 
     for url in urls:
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=15)
+            resp = requests.get(url, headers=HEADERS, timeout=15, verify=False)
             if resp.status_code != 200:
                 continue
             soup = BeautifulSoup(resp.text, "html.parser")
@@ -252,8 +297,9 @@ def fetch_wayne_mi(cutoff_date: str, only_upcoming: bool) -> List[Dict[str, str]
                 urljoin(url, a.get("href", ""))
                 for a in soup.select("a[href*='properties.html']")
             ]
+            print(f"[Wayne County, MI] Found {len(prop_links)} batch property link(s) on {url}")
             for p_url in list(dict.fromkeys(prop_links))[:5]:
-                p_resp = requests.get(p_url, headers=HEADERS, timeout=15)
+                p_resp = requests.get(p_url, headers=HEADERS, timeout=15, verify=False)
                 if p_resp.status_code != 200:
                     continue
                 p_soup = BeautifulSoup(p_resp.text, "html.parser")
@@ -265,7 +311,6 @@ def fetch_wayne_mi(cutoff_date: str, only_upcoming: bool) -> List[Dict[str, str]
                         if "removed" in parcel.lower():
                             continue
                         if only_upcoming:
-                            # Skip undated historical batches when ONLY_UPCOMING is enforced
                             continue
                         rows.append(
                             normalize_row(
